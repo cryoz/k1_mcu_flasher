@@ -4,7 +4,7 @@
 # MCU Update script for Creality K1 / K1C / K1 MAX printers
 ###########################################################
 # Pure python implementation
-# v0.2
+# v0.3
 # (c) 2024 CryoZ
 ###########################################################
 
@@ -18,7 +18,7 @@ import serial
 from time import sleep
 
 
-# Compute simple CRC
+# Compute inverted byte-sum checksum
 def crc(data: bytes):
     x = 0
     for i in data:
@@ -35,14 +35,16 @@ def debug(msg: str, verbose: bool):
 
 # Send magic string for enter bootloader from working app
 def _send_magic(ser: serial.Serial, v: bool):
-    result = None
+    result = 1
+    if ser is None:
+        return 0
     magic = b'\x20\x1c\x20\x52\x65\x71\x75\x65\x73\x74\x20\x53\x65\x72\x69\x61\x6c\x20\x42\x6f\x6f\x74\x6c\x6f\x61\x64\x65\x72\x21\x21\x20\x7e'
     try:
         if not ser.is_open:
             debug(f'open port {ser.name}', v)
             ser.open()
         debug('send magic', v)
-        if ser.write(magic) == 0:
+        if ser.write(magic) != len(magic):
             print('Cannot write data!')
             return 0
     except serial.SerialTimeoutException:
@@ -57,7 +59,7 @@ def _send_magic(ser: serial.Serial, v: bool):
 
 # Handshake stage:
 #  bootloader waiting 15 secs after startup for handshake, then launch app
-#  if app corrupted by crc16 - bootloader waiting for handshake forever
+#  if app markers are absent - bootloader waits for handshake forever
 #  ALL stages requred passing handshake stage ONCE
 # send: 0x75, receive ack: 0x75
 def _handshake(ser: serial.Serial, v: bool):
@@ -67,7 +69,7 @@ def _handshake(ser: serial.Serial, v: bool):
             debug(f'open port {ser.name}', v)
             ser.open()
         debug('send handshake', v)
-        if ser.write(bytes([0x75])) == 0:
+        if ser.write(bytes([0x75])) != 1:
             print('Cannot write data!')
             return 0
         r = ser.read(1)
@@ -86,8 +88,8 @@ def _handshake(ser: serial.Serial, v: bool):
 
 
 # Version stage:
-# bootloader checks for crc16 of app, if passed - combine hw version string (in bootloader area) and fw version string (in fw area)
-# if crc16 not passed - sending 25 bytes of 0x00
+# bootloader combines hw version string (in bootloader area) and fw version string (in fw area)
+# bootloader sends the strings without first checking an application CRC16
 # send 00ff (ff - crc), receive string (25 bytes+crc) of combined hw version and fw version
 def _get_version(ser: serial.Serial, v: bool):
     result = None
@@ -96,7 +98,7 @@ def _get_version(ser: serial.Serial, v: bool):
             debug(f'open port {ser.name}', v)
             ser.open()
         debug('send version request', v)
-        if ser.write(bytes([0x00, 0xff])) == 0:
+        if ser.write(bytes([0x00, 0xff])) != 2:
             print('Cannot write data!')
             return None
         r = ser.read(26)
@@ -113,7 +115,7 @@ def _get_version(ser: serial.Serial, v: bool):
 
 
 # Get sector size stage
-#  mostly = 1, multiplier for receive buffer of firmware
+#  multiplier in KiB for receive buffer of firmware
 # send 03fc (fc - crc), receive sector size (1 byte+crc)
 def _get_sector_size(ser: serial.Serial, v: bool):
     result = None
@@ -122,7 +124,7 @@ def _get_sector_size(ser: serial.Serial, v: bool):
             debug(f'open port {ser.name}', v)
             ser.open()
         debug('send sectorsize request', v)
-        if ser.write(bytes([0x03, 0xfc])) == 0:
+        if ser.write(bytes([0x03, 0xfc])) != 2:
             print('Cannot write data!')
             return None
         r = ser.read(2)
@@ -130,7 +132,8 @@ def _get_sector_size(ser: serial.Serial, v: bool):
             debug(f'rcv data {hexlify(r)}', v)
             if len(r) == 2 and r[-1] == crc(r[:-1]):
                 debug(f'sector size received! {r[0]}', v)
-                result = r[0]
+                if r[0] > 0:
+                    result = r[0]
     except serial.SerialTimeoutException:
         print(f'Timeout serial {ser.name}')
     except serial.SerialException as e:
@@ -139,8 +142,8 @@ def _get_sector_size(ser: serial.Serial, v: bool):
 
 
 # App start stage
-# bootloader check crc16 of fw in flash, if succeded - passes program flow to fw entrypoint
-# send 02fd (fd - crc), receive ack 0x75
+# bootloader checks crc16 (see handshake), then passes control to fw entrypoint
+# send 02fd (fd - crc), receive ack 758a; marker failure returns 1fe0
 def _app_start(ser: serial.Serial, v: bool):
     result = None
     try:
@@ -148,13 +151,13 @@ def _app_start(ser: serial.Serial, v: bool):
             debug(f'open port {ser.name}', v)
             ser.open()
         debug('send app_start request', v)
-        if ser.write(bytes([0x02, 0xfd])) == 0:
+        if ser.write(bytes([0x02, 0xfd])) != 2:
             print('Cannot write data!')
             return None
         r = ser.read(2)
         if len(r) > 0:
             debug(f'rcv data {hexlify(r)}', v)
-            if r[0] == 0x75 and r[-1] == crc(r[:-1]):
+            if len(r) == 2 and r[0] == 0x75 and r[-1] == crc(r[:-1]):
                 debug('app started!', v)
                 result = 1
             else:
@@ -168,12 +171,12 @@ def _app_start(ser: serial.Serial, v: bool):
 
 
 # Flash FW stage
-# receive fw by chunks, size of chunks = sector size << 16, to ram, then writes to flash.
-# 1) update request: send 0xfe (fe - crc), receive ack 0x75
-# 2) send fw size: send dword of size with leading crc, receive ack 0x75
+# receive fw by chunks, size of chunks = sector size * 1024, to ram, then writes to flash.
+# 1) update request: send 01fe (fe - crc), receive ack 758a
+# 2) send fw size: send little-endian dword of size with trailing crc, receive ack 758a
 # 3) send chunks by chunk-size, receive statuses:
-#       0x75 - chunk succeded
-#       0x20 - all firmware flashed
+#       0x75 - intermediate chunk succeeded
+#       0x20 - all firmware flashed, also when final chunk is full-sized
 #       0x21 - error in write ram->rom stage
 #       0x1f - bad crc of received data
 def _flash_fw(ser: serial.Serial, v: bool, ss: int, f: BufferedReader):
@@ -195,25 +198,32 @@ def _flash_fw(ser: serial.Serial, v: bool, ss: int, f: BufferedReader):
         if r[0] == 0x20:
             debug('[flash_update] [3] flash completed', v)
             return 1
+        return 0
 
     result = 0
+    if not 1 <= ss <= 255:
+        return 0
     buffer_size = ss * 1024
     buffer_send = bytearray(buffer_size + 1)
     f.seek(0, SEEK_END)
     size = f.tell()
     f.seek(0)
+    # Flash routine writes halfwords; an odd final byte would be lost.
+    if size == 0 or size % 2 or size > 0xffffffff:
+        print('Invalid firmware size: must be nonzero, even, and fit uint32')
+        return 0
     try:
         if not ser.is_open:
             debug(f'open port {ser.name}', v)
             ser.open()
         debug('send update request', v)
-        if ser.write(bytes([0x01, 0xfe])) == 0:
+        if ser.write(bytes([0x01, 0xfe])) != 2:
             print('Cannot write data!')
             return 0
         r = ser.read(2)
         if len(r) > 0:
             debug(f'[flash_update] [1] rcv data {hexlify(r)}', v)
-            if r[0] == 0x75 and r[-1] == crc(r[:-1]):
+            if len(r) == 2 and r[0] == 0x75 and r[-1] == crc(r[:-1]):
                 debug('[flash_update] [1] update request confirmed!', v)
                 bsize = bytearray()
                 bsize.extend(size.to_bytes(4, 'little'))
@@ -225,18 +235,18 @@ def _flash_fw(ser: serial.Serial, v: bool, ss: int, f: BufferedReader):
                         if len(r) == 2 and r[-1] == crc(r[:-1]):
                             if r[0] == 0x75:
                                 debug('[flash_update] [2] FW size confirmed!', v)
-                                for _ in range(size // buffer_size):
+                                for chunk in range(size // buffer_size):
                                     buffer_send[:-1] = f.read(buffer_size)
                                     buffer_send[-1] = crc(buffer_send[:-1])
-                                    if ser.write(buffer_send) == 0:
+                                    if ser.write(buffer_send) != len(buffer_send):
                                         debug('[flash_update] [3] cannot send data!', v)
                                         return 2
                                     r = ser.read(2)
                                     if len(r) == 2 and r[-1] == crc(r[:-1]):
                                         x = fw_status_check(r)
-                                        if x > 3:
-                                            continue
-                                        else:
+                                        if chunk == size // buffer_size - 1 and size % buffer_size == 0:
+                                            return 1 if x == 1 else 0
+                                        if x != 4:
                                             return 0
                                     else:
                                         return 0
@@ -244,12 +254,12 @@ def _flash_fw(ser: serial.Serial, v: bool, ss: int, f: BufferedReader):
                                 if size_remainder > 0:
                                     buffer_send[:size_remainder] = f.read(size_remainder)
                                     buffer_send[size_remainder] = crc(buffer_send[:size_remainder])
-                                    if ser.write(buffer_send[:size_remainder + 1]) == 0:
+                                    if ser.write(buffer_send[:size_remainder + 1]) != size_remainder + 1:
                                         debug('[flash_update] [4] cannot send data!', v)
                                         return 2
                                     r = ser.read(2)
                                     if len(r) == 2 and r[-1] == crc(r[:-1]):
-                                        return fw_status_check(r)
+                                        return 1 if fw_status_check(r) == 1 else 0
                                     else:
                                         return 0
 
@@ -270,7 +280,7 @@ def _flash_fw(ser: serial.Serial, v: bool, ss: int, f: BufferedReader):
 def open_port(port, baudrate=115200):
     ser = None
     try:
-        ser = serial.Serial(port, baudrate=baudrate, timeout=2.0)
+        ser = serial.Serial(port, baudrate=baudrate, timeout=2.0, write_timeout=2.0)
     except serial.SerialException as e:
         print(f'Error opening serial {port} with error {e}')
     return ser
@@ -279,16 +289,16 @@ def open_port(port, baudrate=115200):
 def handshake(args):
     ser = open_port(args.port)
     v = args.verbose
-    result = 0
+    result = 1
     if ser:
         try:
             try:
                 handshake_check = _handshake(ser, v)
                 if handshake_check is not None and handshake_check:
-                    return 1
+                    return 0
             except Exception as e:
                 print(f'Exception! Port {args.port} with error {str(e)}')
-                result = 0
+                result = 1
         finally:
             ser.close()
     else:
@@ -299,17 +309,17 @@ def handshake(args):
 def get_version(args):
     ser = open_port(args.port)
     v = args.verbose
-    result = 0
+    result = 1
     if ser:
         try:
             try:
                 ver = _get_version(ser, v)
                 if ver is not None:
                     print(f'FW Version: {ver}')
-                    return 1
+                    return 0
             except Exception as e:
                 print(f'Exception! Port {args.port} with error {str(e)}')
-                result = 0
+                result = 1
         finally:
             ser.close()
     else:
@@ -339,9 +349,13 @@ def app_start(args):
             ser.close()
     else:
         print(f'Cannot open port {args.port}')
+    return 1
 
 
 def update(args):
+    if not args.file:
+        print('Firmware file is required for update')
+        return 1
     file = Path(args.file)
     if not file.is_file():
         print(f'File {args.file} is not exists')
@@ -356,15 +370,13 @@ def update(args):
                     if ss is None:
                         debug('Cannot get sector size', v)
                     else:
-                        for retries in range(3):
-                            res = _flash_fw(ser, v, ss, f)
-                            if res is not None:
-                                if res == 1:
-                                    debug('Firmware updated successfully', v)
-                                    return 0
-                                else:
-                                    debug(f'FW flash failed, retry #{retries+1}', v)
-                        debug('FW Update failed after 3 retries', v)
+                        # The bootloader retains its write address between updates.
+                        # Reset the MCU before retrying after any transfer failure.
+                        res = _flash_fw(ser, v, ss, f)
+                        if res == 1:
+                            debug('Firmware updated successfully', v)
+                            return 0
+                        print('FW flash failed; reset MCU before retrying')
                 return 1
             except Exception as e:
                 print(f'Exception! Port {args.port} with error {str(e)}')
@@ -372,7 +384,7 @@ def update(args):
             ser.close()
     else:
         print(f'Cannot open port {args.port}')
-    return 0
+    return 1
 
 
 parser = argparse.ArgumentParser(description='Creality K1 MCU Flasher')
@@ -406,30 +418,39 @@ parser.add_argument('-br',
 
 args = parser.parse_args(args=None if sys.argv[1:] else ['--help'])
 exit_code = 0
+if args.update and not args.file:
+    parser.error('-u/--update requires -f/--file')
 if args.bootloader:
     exit_code = 234
     attempts = 5
     for _ in range(5):
         ser = open_port(args.port, args.baudrate)
-        _send_magic(ser, args.verbose)
+        if _send_magic(ser, args.verbose) != 1:
+            sys.exit(1)
         sleep(1)
         result = handshake(args)
-        if result == 1:
-            exit_code = 1
+        if result == 0:
+            exit_code = 0
             print('Successful entered bootloader!')
             break
     if exit_code == 234:
         print('Cannot enter bootloader, is supported firmware flashed? Exiting...')
         sys.exit(exit_code)
 
-if args.handshake:
+if args.handshake and not args.bootloader:
     exit_code = handshake(args)
+    if exit_code != 0:
+        sys.exit(exit_code)
 if args.version:
     exit_code = get_version(args)
+    if exit_code != 0:
+        sys.exit(exit_code)
 if args.update:
     exit_code = update(args)
+    if exit_code != 0:
+        sys.exit(exit_code)
     exit_code = app_start(args)
-if args.appstart:
+if args.appstart and not args.update:
     exit_code = app_start(args)
 
 sys.exit(exit_code)
